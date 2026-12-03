@@ -121,10 +121,16 @@ TTS_URL = build_service_url("TTS_URL", args.tts_port)
 IMG_URL = build_service_url("IMG_URL", args.image_port)
 COMFYUI_URL = build_service_url("COMFYUI_URL", args.comfyui_port)
 TEXT_AI_ENDPOINT = f"{LLM_URL}/v1/chat/completions"
+# Prompt-gen model may live on a different Ollama than the main chat model
+PROMPT_GEN_ENDPOINT = f"{build_service_url('PROMPT_GEN_URL', args.text_port)}/v1/chat/completions" if os.getenv("PROMPT_GEN_URL") else TEXT_AI_ENDPOINT
 
 MODEL_NAME = os.getenv("MODEL", "dolphin-llama3:8b")
 VISION_MODEL_NAME = os.getenv("VISION_MODEL", "llava:7b-v1.6-mistral-q4_0")
 PROMPT_GEN_MODEL = os.getenv("PROMPT_GEN_MODEL", "brxce/stable-diffusion-prompt-generator")
+# Extra params merged into every main-model chat request. Thinking models (e.g. Qwen3.x)
+# spend the whole max_tokens budget on reasoning unless this is set to "none".
+LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "").strip()
+LLM_EXTRA_PARAMS = {"reasoning_effort": LLM_REASONING_EFFORT} if LLM_REASONING_EFFORT else {}
 
 if not BOT_TOKEN:
     print("ERROR: TELEGRAM_BOT_TOKEN must be set in .env or environment")
@@ -254,6 +260,7 @@ def log_startup_urls():
     logger.info("=== SERVICE URL CONFIGURATION ===")
     logger.info(f"LLM_URL: {LLM_URL}")
     logger.info(f"TEXT_AI_ENDPOINT: {TEXT_AI_ENDPOINT}")
+    logger.info(f"PROMPT_GEN_ENDPOINT: {PROMPT_GEN_ENDPOINT}")
     logger.info(f"TTS_URL: {TTS_URL}")
     logger.info(f"IMG_URL: {IMG_URL}")
     logger.info(f"COMFYUI_URL: {COMFYUI_URL}")
@@ -1197,6 +1204,7 @@ def generate_personal_checkin(chat_id: int) -> Optional[str]:
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.85,
@@ -3079,7 +3087,7 @@ CHARACTER_VIOLATIONS_FALLBACK = [
     "but if i did", "i wish i had a body", "i lack a physical",
     "i don't have physical", "i have no physical form",
     # Infrastructure leak phrases
-    "dolphin", "mistral", "hermes", "llama", "ollama", "comfyui",
+    "dolphin", "mistral", "hermes", "qwen", "llama", "ollama", "comfyui",
     "lm studio", "llama.cpp", "llama-server", "gguf",
     "port 1234", "port 5000", "port 5001", "port 8188", "port 8888", "port 11434",
     "localhost", "127.0.0.1", "flask",
@@ -4343,6 +4351,7 @@ def _build_context_photo_desc(chat_id: int, user_message: str, topic: str) -> st
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -5832,6 +5841,7 @@ def _build_face_reference_prompt() -> str:
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {
@@ -6482,6 +6492,7 @@ def get_text_ai_response(chat_id: int, user_message: str, retry_count: int = 0, 
             response = requests.post(
                 TEXT_AI_ENDPOINT,
                 json={
+                    **LLM_EXTRA_PARAMS,
                     "model": MODEL_NAME,
                     "messages": messages,
                     "temperature": temperature,
@@ -6977,6 +6988,7 @@ def generate_heather_image_rating(description: str, is_intimate: bool, chat_id: 
             response = requests.post(    
                 TEXT_AI_ENDPOINT,
                 json={
+                    **LLM_EXTRA_PARAMS,
                     "model": MODEL_NAME,
                     "messages": messages,
                     "temperature": 0.75,
@@ -7462,6 +7474,7 @@ def _select_loras_for_scene(scene_text: str, is_nsfw: bool) -> List[tuple]:
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {
@@ -7739,6 +7752,7 @@ def _generate_photo_status(chat_id: int, user_request: str) -> str:
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -7863,6 +7877,7 @@ def _generate_photo_caption(chat_id: int, user_request: str, flux_prompt: str, i
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -8139,6 +8154,7 @@ def _llm_extract_persona_facts(response: str) -> list[str]:
         r = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -8213,6 +8229,7 @@ def _generate_photo_context_confusion(chat_id: int, user_request: str) -> str:
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -8531,6 +8548,7 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
         r1 = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": scene_system},
@@ -8568,7 +8586,7 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
         # Feed the plain scene description to the SD-specialized model.
         # It's instruction-tuned to produce comma-separated diffusion-style phrases.
         r2 = requests.post(
-            TEXT_AI_ENDPOINT,
+            PROMPT_GEN_ENDPOINT,
             json={
                 "model": PROMPT_GEN_MODEL,
                 "messages": [
@@ -9748,7 +9766,8 @@ def _generate_reengage_preview(candidate: dict) -> Optional[str]:
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
-                "model": MODEL_NAME, "messages": prompt_messages,
+                **LLM_EXTRA_PARAMS,
+                **LLM_EXTRA_PARAMS, "model": MODEL_NAME, "messages": prompt_messages,
                 "temperature": 0.85, "max_tokens": 2048, "stream": False,
                 "top_p": 0.9, "frequency_penalty": 0.3, "presence_penalty": 0.3
             },
@@ -10247,6 +10266,7 @@ def _get_face_contact_refusal(chat_id: int, user_request: str) -> str:
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -10318,6 +10338,7 @@ def _build_alteration_prompt(chat_id: int, user_request: str, previous_prompt: s
         response = requests.post(
             TEXT_AI_ENDPOINT,
             json={
+                **LLM_EXTRA_PARAMS,
                 "model": MODEL_NAME,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -12363,6 +12384,7 @@ async def main():
                 response = requests.post(
                     TEXT_AI_ENDPOINT,
                     json={
+                        **LLM_EXTRA_PARAMS,
                         "model": MODEL_NAME,
                         "messages": prompt_messages,
                         "temperature": 0.85,
