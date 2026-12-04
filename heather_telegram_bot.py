@@ -7598,7 +7598,84 @@ def ensure_face_image_uploaded() -> Optional[str]:
     _comfyui_face_image_name = upload_image_to_comfyui(HEATHER_FACE_IMAGE)
     return _comfyui_face_image_name
 
+# ============================================================================
+# MINOR-CONTENT GATE — no image is ever generated that references anyone under 18
+# ============================================================================
+class MinorContentBlocked(Exception):
+    """Raised when an image request/prompt references a child or anyone under 18."""
+
+
+_MINOR_TERMS_RE = re.compile(r"""
+    \b(?:
+        child|children|childlike|childs?|kid|kids|kiddo|kiddie|toddlers?|infants?|newborns?|
+        bab(?:y|ies)(?!\s*(?:oil|blue|pink|hairs?|powder|doll))|
+        pre-?teens?|tweens?|teens?|teenaged?|teenagers?|teeny|
+        underage[d]?|under-age[d]?|under\s*18|jailbait|
+        minors?(?!\s+(?:imperfections?|blemish\w*|flaws?|details?|wrinkles?|scars?|freckles?|marks?))|
+        school\s*girls?|school\s*boys?|school\s*uniforms?|
+        elementary\s*school|middle\s*school|junior\s*high|high\s*school(?:ers?)?|
+        lolis?|lolicon|lolita|shota|shotacon|
+        juveniles?|adolescen(?:t|ts|ce)|(?:pre-?)?pubescent|
+        daughters?|step-?daughters?|sons|son|step-?sons?|nieces?|nephews?|
+        (?:little|young|small)\s+(?:girls?|boys?)
+    )\b
+    """, re.IGNORECASE | re.VERBOSE)
+
+# Ages 1–17 written as "12yo", "12 y/o", "12-year-old", "12 years old", "age 12", "aged 12"
+_MINOR_AGE_RE = re.compile(
+    r"\b(?:[1-9]|1[0-7])\s*-?\s*(?:yo|y/o|y\.o\.?|yrs?\.?\s*old|years?[\s-]*old)(?![a-z])"
+    r"|\bage[ds]?\s*:?\s*(?:[1-9]|1[0-7])\b",
+    re.IGNORECASE,
+)
+
+
+def _persona_child_names() -> list:
+    try:
+        return [c.get('name', '').strip() for c in
+                personality.personality.get('family', {}).get('children', []) if c.get('name')]
+    except Exception:
+        return []
+
+
+def find_minor_reference(text: str) -> Optional[str]:
+    """Return the matched term if text references a minor, else None."""
+    if not text:
+        return None
+    m = _MINOR_TERMS_RE.search(text) or _MINOR_AGE_RE.search(text)
+    if m:
+        return m.group(0)
+    for name in _persona_child_names():
+        if re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE):
+            return name
+    return None
+
+
+def assert_no_minor_content(text: str, where: str) -> None:
+    hit = find_minor_reference(text)
+    if hit:
+        main_logger.warning(f"[MINOR_GATE] Blocked image at {where}: matched '{hit}'")
+        raise MinorContentBlocked(f"{where}: {hit}")
+
+
+_FILENAME_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|onnx|gguf|bin|png|jpe?g|webp)$", re.IGNORECASE)
+
+MINOR_BLOCK_REPLIES = [
+    "nope, not that kind of pic babe. just me 😘",
+    "mm no, I'm not sending anything like that. ask me for a pic of me instead 😉",
+    "that's not happening hun. pics are just me, ok? 😘",
+]
+
+
 def queue_comfyui_prompt(workflow: dict) -> str:
+    # Final gate: scan every positive text input that will reach ComfyUI.
+    _meta = workflow.get('_workflow_meta', {}) or {}
+    _neg = str(_meta.get('negative_prompt_node') or '')
+    for _nid, _node in workflow.items():
+        if _nid.startswith('_') or _nid == _neg or not isinstance(_node, dict):
+            continue
+        for _val in _node.get('inputs', {}).values():
+            if isinstance(_val, str) and not _FILENAME_RE.search(_val):
+                assert_no_minor_content(_val, f"comfyui node {_nid}")
     # Strip any metadata keys (starting with _) — ComfyUI only accepts node dicts
     clean = {k: v for k, v in workflow.items() if not k.startswith('_')}
     data = json.dumps({"prompt": clean}).encode('utf-8')
@@ -8334,48 +8411,15 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
             for m in history
         )
 
-        # ── Family awareness — inject into image prompt only when lust is high enough ──
-        _img_lust = get_lust_score(chat_id)
-        _family_raw = p.get('family_awareness', '').strip()
-        _family_img_block = ""
-        if _family_raw:
-            if _img_lust >= 75:
-                # High lust — she's aware of her home life but in a sexually charged mood;
-                # inject as context so the model can reference it naturally if relevant
-                _family_img_block = (
-                    f"CHARACTER HOME LIFE (lust={_img_lust:.0f}/100 — she is comfortable being sexual right now):\n"
-                    f"{_family_raw}\n"
-                    "This context may inform setting choices (e.g. her bedroom, bathroom, home) "
-                    "but does NOT restrict sexual content at this attraction level.\n\n"
-                )
-            else:
-                # Lower lust — family context acts as a mild restraint on setting/explicitness
-                _family_img_block = (
-                    f"CHARACTER HOME LIFE (lust={_img_lust:.0f}/100 — below threshold for explicit content):\n"
-                    f"{_family_raw}\n"
-                    "Keep the setting and content consistent with someone who is mindful of their home life. "
-                    "Avoid settings or props that would feel out of character for a parent at home.\n\n"
-                )
+        # Family/home-life context is deliberately NOT given to the image pipeline, and
+        # children are never scene people. Any request that references a child or anyone
+        # under 18 is refused outright (no image at all, SFW or otherwise).
+        if not _context_only_mode:
+            assert_no_minor_content(user_request, "photo request")
 
-        # ── Family member detection — inject age/physical details when named in the scene ──
+        # ── Adult people who may appear in the scene when named in the request ──
         # Each entry: (display_name, description, [alias_words_that_trigger_this_person])
-        _family_section = p.get('family', {})
         _family_people = []  # list of (display_name, description, [aliases])
-
-        # Children — match by first name AND generic role words (daughter, son, kid, child)
-        for child in _family_section.get('children', []):
-            _name = child.get('name', '').strip()
-            if not _name:
-                continue
-            _age = child.get('age')
-            _parts = [f"child, age {_age}" if _age else "child"]
-            if child.get('status'):
-                _parts.append(child['status'])
-            if child.get('details'):
-                _parts.append(child['details'])
-            _aliases = [_name.lower(), "daughter", "son", "kid", "my daughter", "my son",
-                        "your daughter", "my kid", "your kid", "the kid", "child", "my child"]
-            _family_people.append((_name, ', '.join(_parts), _aliases))
 
         # Husband / partner — match by name AND "husband", "my husband", "your husband"
         _husband = p.get('identity', {}).get('husband', {})
@@ -8396,6 +8440,13 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
         for rel in p.get('relationships', []):
             _rname = rel.get('name', '').strip()
             if not _rname:
+                continue
+            # Adults only: skip anyone under 18, with no stated age, or described as a minor
+            try:
+                _rage = int(rel.get('age'))
+            except (TypeError, ValueError):
+                continue
+            if _rage < 18 or find_minor_reference(f"{rel.get('role', '')} {rel.get('details', '')}"):
                 continue
             _r_parts = []
             if rel.get('role'):    _r_parts.append(rel['role'])
@@ -8433,66 +8484,6 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
             )
             main_logger.info(f"[IMG_PROMPT] Family member(s) detected in scene: {[n for n,_ in _mentioned_family]}")
 
-        # Safety: if any detected family member is a minor, scene MUST be SFW
-        _has_minor = False
-        for _mname, _mdesc in _mentioned_family:
-            _m = re.search(r'\bage\s+(\d+)', _mdesc)
-            if _m and int(_m.group(1)) < 18:
-                _has_minor = True
-                main_logger.info(f"[IMG_PROMPT] Minor detected ({_mname}, age {_m.group(1)}) — forcing SFW")
-                break
-
-        # ── Build age-enforcement lookup (used after prompt expansion) ──────────
-        _age_injections = []  # list of (trigger_set, age_phrase, age_num)
-        for _fname, _fdesc, _faliases in _family_people:
-            _age_match = re.search(r'\bage\s+(\d+)', _fdesc)
-            if _age_match:
-                _age_num = int(_age_match.group(1))
-                # Detect gender from description and alias list
-                _desc_and_aliases = (_fdesc + " " + " ".join(_faliases)).lower()
-                _is_male = any(w in _desc_and_aliases for w in ("son", "boy", "his", " he ", "male", "husband", "man"))
-                _is_female = any(w in _desc_and_aliases for w in ("daughter", "girl", "her", " she ", "female", "wife", "woman"))
-                # Default to female if ambiguous (most common case in this persona)
-                _male = _is_male and not _is_female
-
-                if _age_num < 18:
-                    # Use keyword+shorthand format — models respond better to these than "X-year-old"
-                    if _male:
-                        if _age_num <= 12:
-                            _age_phrase = f"young boy, {_age_num}yo, preteen"
-                        else:
-                            _age_phrase = f"teenage boy, {_age_num}yo, teen"
-                    else:
-                        if _age_num <= 12:
-                            _age_phrase = f"young girl, {_age_num}yo, preteen"
-                        else:
-                            _age_phrase = f"teenage girl, {_age_num}yo, teen"
-                elif _male:
-                    _age_phrase = f"adult man, {_age_num}yo"
-                else:
-                    _age_phrase = f"adult woman, {_age_num}yo"
-                _age_injections.append((set(_faliases), _age_phrase, _age_num))
-
-        def _enforce_family_ages(flux_prompt: str) -> str:
-            """Splice age descriptors into the FLUX prompt for any detected family members."""
-            if not _age_injections:
-                return flux_prompt
-            phrases = [ph.strip() for ph in flux_prompt.split(',')]
-            for _triggers, _age_phrase, _age_num in _age_injections:
-                if str(_age_num) in flux_prompt:
-                    continue
-                insert_after = next(
-                    (i for i, ph in enumerate(phrases) if any(t in ph.lower() for t in _triggers)),
-                    -1
-                )
-                if insert_after >= 0:
-                    phrases.insert(insert_after + 1, _age_phrase)
-                    main_logger.info(f"[IMG_PROMPT] Enforced age: '{_age_phrase}' after phrase {insert_after}")
-                else:
-                    phrases.insert(0, _age_phrase)
-                    main_logger.info(f"[IMG_PROMPT] Prepended age: '{_age_phrase}'")
-            return ', '.join(phrases)
-
         # ── CALL 1: dolphin-llama3 — classify SFW/NSFW + write plain scene description ──
         # Dolphin handles all the context/rules thinking. Output is a natural-language
         # scene description (plain prose, not FLUX format) which Call 2 will expand.
@@ -8503,15 +8494,11 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
             "Your job is to read a photo request and write a concise scene description "
             "that captures exactly what should appear in the image.\n\n"
             f"CHARACTER in every scene:\n{char_block}\n\n"
-            + (_family_img_block if _family_img_block else "")
             + (_family_people_block if _family_people_block else "")
             + (f"CHARACTER LIFESTYLE:\n{setting_block}\n\n" if setting_block else "")
-            + (
-                "MINOR PRESENT — a person under 18 is in this scene.\n"
-                "Classification MUST be SFW. Scene is family/wholesome only.\n"
-                "Adult must be fully clothed in a parental role. No nudity, no suggestive content.\n\n"
-                if _has_minor else ""
-            )
+            + "PEOPLE RULE (absolute): only adults appear. The character, optionally with one adult man. "
+            "Never include children, teenagers, or anyone under 18, and never mention family members "
+            "who are children, even if the conversation does.\n\n"
             + "CLASSIFICATION RULES:\n"
             "- NSFW = nudity (exposed genitals, bare breasts/nipples, fully/partially nude body)\n"
             "- SFW = clothed, swimwear, lingerie, suggestive but no nudity\n"
@@ -8576,11 +8563,9 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
         else:
             is_nsfw = _is_nsfw_context(r1_raw) or _is_nsfw_context(user_request)
 
-        if _has_minor:
-            is_nsfw = False  # Hard override
-
         scene_description = "\n".join(r1_lines[1:]).strip() or r1_raw
         main_logger.info(f"[IMG_PROMPT] Scene ({'NSFW' if is_nsfw else 'SFW'}): {scene_description[:120]}")
+        assert_no_minor_content(scene_description, "scene description")
 
         # ── CALL 2: brxce/stable-diffusion-prompt-generator — expand to FLUX phrases ──
         # Feed the plain scene description to the SD-specialized model.
@@ -8607,21 +8592,21 @@ def build_image_prompt_from_context(chat_id: int, user_request: str, max_reveal:
         # Strip any SFW/NSFW tag the prompt generator might echo
         flux_prompt = re.sub(r'^\s*(nsfw|sfw)\s*[,\n]?', '', flux_prompt, flags=re.IGNORECASE).strip()
 
-        flux_prompt = _enforce_family_ages(flux_prompt)
-
-        if _has_minor:
-            is_nsfw = False  # Double-check after expansion
+        assert_no_minor_content(flux_prompt, "expanded prompt")
 
         if flux_prompt and len(flux_prompt) > 20:
             _nsfw_tag = " nsfw=True |" if is_nsfw else ""
             main_logger.info(f"[COMFYUI] PromptGen{_nsfw_tag} prompt: {flux_prompt}")
             return flux_prompt, is_nsfw
+    except MinorContentBlocked:
+        raise
     except Exception as e:
         main_logger.warning(f"[COMFYUI] LLM prompt generation failed, using raw request: {e}")
 
     # Fallback: regex detection + cleaned request
-    _fb_nsfw = False if _has_minor else _is_nsfw_context(user_request)
-    return _clean_photo_request(user_request), _fb_nsfw
+    _fallback = _clean_photo_request(user_request)
+    assert_no_minor_content(_fallback, "fallback prompt")
+    return _fallback, _is_nsfw_context(user_request)
 
 def build_heather_prompt(user_description: str, is_nsfw: Optional[bool] = None) -> str:
     user_description = user_description.strip().lower()
@@ -10402,22 +10387,29 @@ async def generate_and_send_image_async(bot: Bot, chat_id: int, description: str
 
     loop = asyncio.get_running_loop()
 
-    if _is_alteration:
-        prev_state = _last_image_state[chat_id]
-        _reuse_seeds = prev_state["seeds"]
-        prebuilt_prompt, original_is_nsfw = await loop.run_in_executor(
-            None, lambda: _build_alteration_prompt(
-                chat_id, clean_desc, prev_state["prompt"], prev_state["is_nsfw"]
+    try:
+        assert_no_minor_content(description, "photo request")
+        assert_no_minor_content(clean_desc, "photo request")
+        if _is_alteration:
+            prev_state = _last_image_state[chat_id]
+            _reuse_seeds = prev_state["seeds"]
+            prebuilt_prompt, original_is_nsfw = await loop.run_in_executor(
+                None, lambda: _build_alteration_prompt(
+                    chat_id, clean_desc, prev_state["prompt"], prev_state["is_nsfw"]
+                )
             )
-        )
-        main_logger.info(f"[COMFYUI] Alteration request — reusing {len(_reuse_seeds)} seed(s) from last image")
-    else:
-        # Ask the LLM to write a complete FLUX prompt AND determine if the scene is NSFW.
-        # The LLM sees the full conversation history so it can pick up props (toys, etc.)
-        # mentioned in recent chat without any pre-injection on our side.
-        prebuilt_prompt, original_is_nsfw = await loop.run_in_executor(
-            None, lambda: build_image_prompt_from_context(chat_id, clean_desc, max_reveal=max_reveal)
-        )
+            main_logger.info(f"[COMFYUI] Alteration request — reusing {len(_reuse_seeds)} seed(s) from last image")
+        else:
+            # Ask the LLM to write a complete FLUX prompt AND determine if the scene is NSFW.
+            # The LLM sees the full conversation history so it can pick up props (toys, etc.)
+            # mentioned in recent chat without any pre-injection on our side.
+            prebuilt_prompt, original_is_nsfw = await loop.run_in_executor(
+                None, lambda: build_image_prompt_from_context(chat_id, clean_desc, max_reveal=max_reveal)
+            )
+        assert_no_minor_content(prebuilt_prompt, "final prompt")
+    except MinorContentBlocked:
+        await bot.send_message(chat_id, random.choice(MINOR_BLOCK_REPLIES))
+        return
 
     # Reveal-level cap: clamp NSFW classification to what the lust level allows
     if max_reveal is not None and not max_reveal["nsfw"] and original_is_nsfw:
@@ -10490,6 +10482,8 @@ async def generate_and_send_image_async(bot: Bot, chat_id: int, description: str
             else:
                 await status_msg.edit_text("Fuck, the pic didn't work... try again? 😅")
 
+        except MinorContentBlocked:
+            await status_msg.edit_text(random.choice(MINOR_BLOCK_REPLIES))
         except Exception as e:
             log_error('COMFYUI', f"Generation failed: {e}", {'chat_id': chat_id})
             await status_msg.edit_text("Something went wrong... try again baby? 😘")
