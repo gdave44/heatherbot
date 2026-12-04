@@ -14,7 +14,7 @@ WORKDIR /app
 ARG REPO_URL=https://github.com/gdave44/heatherbot.git
 # Pinned so a rebuild cannot silently deploy newer code.
 # Bump REPO_REF deliberately to update.
-ARG REPO_REF=de0cf71e40a6c1f984148b5149e377c8d4ef1d7a
+ARG REPO_REF=90091d79c829a5d025506ae5bb1947c27d8eb1f4
 RUN git init -q . && git remote add origin $REPO_URL \
     && git fetch -q --depth=1 origin $REPO_REF && git checkout -q FETCH_HEAD
 
