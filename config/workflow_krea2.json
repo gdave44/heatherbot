@@ -120,12 +120,12 @@
       "lora_3": {
         "on": true,
         "lora": "Krea2/snofs_krea_v1_6.safetensors",
-        "strength": 0.7
+        "strength": 1.0
       },
       "lora_4": {
-        "on": false,
+        "on": true,
         "lora": "Krea2/ToniLora-Krea2.safetensors",
-        "strength": 0.0
+        "strength": 1.0
       }
     }
   },
