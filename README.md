@@ -213,7 +213,7 @@ docker compose logs -f heatherbot
 | `./heatherbot/data` | `/app/data` | Conversation history, user state |
 | `./heatherbot/config` | `/app/config` | Persona YAML, workflow JSON, face image, story bank |
 
-Place your persona YAML, `workflow_pony.json` (or `workflow_flux.json`), `heather_face.png`, and optionally `heather_stories.yaml` in `./heatherbot/config/` before starting.
+Place your persona YAML, `workflow_krea2.json` (default; or `workflow_flux.json` / `workflow_pony.json`), `heather_face.png` (only needed for face-swap workflows), and optionally `heather_stories.yaml` in `./heatherbot/config/` before starting.
 
 ### docker-compose.yml
 
@@ -279,8 +279,8 @@ BREADCRUMB_LOGGING=0          # Set to 1 for full pipeline trace logs
 
 ### ComfyUI Setup
 
-1. Place your workflow JSON at `config/workflow_pony.json` (Pony) or `config/workflow_flux.json` (FLUX)
-2. Place a face source image at `config/heather_face.png`
+1. Place your workflow JSON at `config/workflow_krea2.json` (Krea 2, default, no face swap), `config/workflow_flux.json` (FLUX + ReActor) or `config/workflow_pony.json` (Pony)
+2. For face-swap workflows, place a face source image at `config/heather_face.png`
 3. The bot uploads the face image to ComfyUI's input directory automatically on first generation
 4. Negative prompts are preserved from the workflow JSON — the bot does not overwrite them
 5. LoRAs are checked at runtime against ComfyUI's available list; missing ones are logged and skipped

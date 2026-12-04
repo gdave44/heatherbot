@@ -596,7 +596,7 @@ TTS_ENDPOINT = TTS_URL
 COMFYUI_ENDPOINT = COMFYUI_URL
 
 # ComfyUI settings — node IDs are set below after workflow loading
-WORKFLOW_FILE = os.getenv("COMFYUI_WORKFLOW_FILE", os.path.join(CONFIG_DIR, "workflow_flux.json"))
+WORKFLOW_FILE = os.getenv("COMFYUI_WORKFLOW_FILE", os.path.join(CONFIG_DIR, "workflow_krea2.json"))
 FACE_WORKFLOW_FILE = os.getenv("COMFYUI_FACE_WORKFLOW_FILE", os.path.join(CONFIG_DIR, "workflow_face.json"))
 HEATHER_FACE_IMAGE = os.getenv("COMFYUI_FACE_IMAGE", os.path.join(CONFIG_DIR, "heather_face.png"))
 FLUX_GUIDANCE = 5.0
@@ -5821,6 +5821,9 @@ def check_tts_status() -> tuple[bool, str]:
         return False, "Offline"
 
 def check_heather_face() -> bool:
+    # Workflows without a face-swap node (e.g. Krea2) don't need a face reference.
+    if not WORKFLOW_USES_FACE:
+        return True
     return os.path.exists(HEATHER_FACE_IMAGE)
 
 def _build_face_reference_prompt() -> str:
@@ -7069,6 +7072,10 @@ _WF_FACE_SWAP_NODES     = _WF_META.get("face_swap_nodes", ["10", "11", "13", "14
 _WF_MODEL_REWIRE_NODES  = _WF_META.get("model_rewire_nodes", [])
 # Model-specific quality token prefix prepended to every positive prompt (e.g. Pony score tags)
 _WF_PROMPT_PREFIX       = _WF_META.get("prompt_prefix", "")
+# Pose ControlNet is FLUX-specific (Union Pro + checkpoint VAE output); set false for other bases
+_WF_CONTROLNET_ENABLED  = _WF_META.get("controlnet", True)
+# True when the workflow has a ReActor face-swap source image node
+WORKFLOW_USES_FACE      = bool(COMFYUI_WORKFLOW and FACE_IMAGE_NODE and FACE_IMAGE_NODE in COMFYUI_WORKFLOW)
 # For ControlNet positive input: use guidance node if present, else positive prompt node
 _WF_CONTROLNET_POS_NODE = _WF_META.get("controlnet_positive_node",
                                         _WF_GUIDANCE_NODE if _WF_GUIDANCE_NODE else POSITIVE_PROMPT_NODE)
@@ -7078,7 +7085,9 @@ if FACE_WORKFLOW:
     main_logger.info(f"[COMFYUI] Face workflow loaded: {FACE_WORKFLOW_FILE}")
 else:
     main_logger.info(f"[COMFYUI] Face workflow not found ({FACE_WORKFLOW_FILE}) — will derive from main workflow if needed")
-if os.path.exists(HEATHER_FACE_IMAGE):
+if not WORKFLOW_USES_FACE:
+    main_logger.info("[COMFYUI] Workflow has no face swap — face reference not required")
+elif os.path.exists(HEATHER_FACE_IMAGE):
     main_logger.info(f"[COMFYUI] Face image found: {HEATHER_FACE_IMAGE}")
 else:
     main_logger.warning(f"[COMFYUI] Face image NOT found: {HEATHER_FACE_IMAGE}")
@@ -7150,13 +7159,17 @@ def _compute_sha256(path: str) -> Optional[str]:
         return None
 
 def _normalize_base_model(raw: str) -> str:
-    """Normalize a raw base model string to one of: flux, sdxl, pony, sd15, unknown.
+    """Normalize a raw base model string to one of: krea2, flux, sdxl, pony, sd15, unknown.
 
     Works on metadata values, Civitai baseModel strings, and filenames.
     """
     if not raw:
         return "unknown"
     s = raw.lower()
+    import re as _re
+    # Krea 2 (not FLUX.1-Krea-dev, whose LoRAs are FLUX LoRAs)
+    if _re.search(r'krea[\s_\-]?2', s) and "flux" not in s:
+        return "krea2"
     if "flux" in s:
         return "flux"
     if "pony" in s:
@@ -7407,7 +7420,12 @@ def build_lora_registry() -> None:
 
 # LoRAs excluded from dynamic selection — retired/superseded files only.
 # There are no always-on LoRAs; the LLM selects all of them including NSFW base LoRAs.
-_ALWAYS_ON_LORAS: set = set()
+_ALWAYS_ON_LORAS: set = {
+    _v["lora"]
+    for _n in (COMFYUI_WORKFLOW or {}).values()
+    for _k, _v in _n.get("inputs", {}).items()
+    if _k.startswith("lora_") and isinstance(_v, dict) and _v.get("on") and _v.get("lora")
+}
 
 # LoRA filenames that have been superseded or renamed — excluded from selection
 # even if the old file still exists on disk.
@@ -8749,6 +8767,8 @@ def generate_heather_image(user_description: str, progress_callback=None, is_nsf
         last_clip_node = _WF_CHECKPOINT_NODE   # checkpoint clip output
         dyn_node_id = _WF_LORA_START
         for lora_file, trigger_word in scene_loras:
+            if lora_file in _ALWAYS_ON_LORAS:
+                continue  # already loaded by the workflow itself
             if not _lora_available(lora_file):
                 continue
             # Hard gate: block retired or incompatible LoRAs at injection time.
@@ -8813,7 +8833,7 @@ def generate_heather_image(user_description: str, progress_callback=None, is_nsf
                 workflow[_WF_LATENT_NODE]["inputs"]["height"] = 768
 
         # Only inject ControlNet for poses that benefit from it
-        if pose_config.get("use_controlnet"):
+        if pose_config.get("use_controlnet") and _WF_CONTROLNET_ENABLED:
             workflow["50"] = {
                 "inputs": {"image": pose_config["image"], "upload": "image"},
                 "class_type": "LoadImage",
