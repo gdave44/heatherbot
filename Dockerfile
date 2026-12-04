@@ -12,11 +12,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 ARG REPO_URL=https://github.com/gdave44/heatherbot.git
-RUN git clone --depth=1 $REPO_URL .
+# Pinned so a rebuild cannot silently deploy newer code.
+# Bump REPO_REF deliberately to update.
+ARG REPO_REF=e0c38f629cc2599bf7ab1af6a2fe423a251c3efb
+RUN git init -q . && git remote add origin $REPO_URL \
+    && git fetch -q --depth=1 origin $REPO_REF && git checkout -q FETCH_HEAD
 
 RUN pip install --upgrade pip \
-    && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu124 \
     && pip install --no-cache-dir -r requirements.txt
+
+# 2026-11-06: torch/torchvision for the Falconsai NSFW classifier (transformers needs them;
+# not in requirements.txt). cu128 wheels cover the RTX 5090 (sm_120).
+RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
 VOLUME ["/app/data", "/app/config"]
 
